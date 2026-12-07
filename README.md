@@ -13,7 +13,7 @@ shell scripts for every step, every secret in Ansible Vault, and a verify step.
                │ Pangolin (VPS) │  TLS + Pangolin SSO in front
                └───────┬────────┘
                        │ WireGuard tunnel
-              newt @ 192.168.0.250 (LAN)
+              newt site connector @ 192.168.7.110 (mgmt VLAN)
                        │ https :443
  mgmt VLAN 7 ──────────▼──────────────────────────────────────────────
   VM 180 "proxcenter" 192.168.7.30  (clone of sealed template 9131)

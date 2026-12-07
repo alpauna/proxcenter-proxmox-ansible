@@ -6,14 +6,16 @@
 self-signed certificate is issued for that name.
 
 ## Network path
-newt (site connector) on **192.168.0.250** → **192.168.7.30:443**. Allow that in
-OPNsense: source 192.168.0.250, destination 192.168.7.30, TCP 443. Nothing else needs
+Traffic reaches the VM from the newt site connector at **192.168.7.110** (on the
+mgmt VLAN, so no firewall hop). If your newt sits on another VLAN, allow it to reach
+192.168.7.30 on TCP 443. Nothing else needs
 to reach the VM except your admin workstation (443, and 22 for Ansible).
 
 ## Resource (Pangolin dashboard)
 1. **Resources → Add Resource → HTTP**, name `ProxCenter`, domain `mgmt.alshowto.com`,
    subdomain `proxcenter`.
-2. **Target**: site = the LAN site (newt on 192.168.0.250), method **https**,
+2. **Target**: site = the mgmt site (newt on 192.168.7.110), method **https** (**not** the default
+   http: plain HTTP to port 443 gives **502 Bad Gateway**),
    IP `192.168.7.30`, port `443`.
 3. **Authentication**: keep **Platform SSO on** and restrict it to your user/role.
    ProxCenter controls the whole cluster, so its own login shouldn't be the only door
@@ -22,17 +24,14 @@ to reach the VM except your admin workstation (443, and 22 for Ansible).
 4. Save, then open `https://proxcenter.mgmt.alshowto.com`: Pangolin SSO first, then
    ProxCenter's login.
 
-## Points to confirm on your instance
-Pangolin's docs don't say whether an `https` target with a **self-signed**
-certificate is verified or skipped. If the resource answers **502**:
-- check the target's TLS settings in the dashboard (some versions offer TLS server name
-  or skip-verify), or
-- import a certificate Pangolin trusts into ProxCenter: Settings → HTTPS supports
-  import and ACME (DNS-01 with RFC 2136/PowerDNS/acme-dns), so it can hold a real
-  certificate for `proxcenter.mgmt.alshowto.com`.
-
-Consoles (noVNC/SPICE) use WebSockets. Pangolin uses Traefik, which normally passes
-them through, but its docs don't state it. Test a VM console after publishing.
+## Tested behaviour
+- **Self-signed certificate**: with method `https`, Pangolin accepted ProxCenter's
+  self-signed certificate (tested 2026-12-06): `/api/health` 200, `/` → 308 `/home`.
+- **502 Bad Gateway** right after adding the resource: the target method was `http`.
+  A capture on the VM showed readable HTTP headers arriving on port 443. Switch it to `https`.
+- Consoles (noVNC/SPICE) use WebSockets; test one after publishing.
+- Turn **Pangolin authentication** back on after testing. Without it, ProxCenter's login is
+  the only thing between the internet and your cluster.
 
 ## Automating it later
 Pangolin has an Integration API (`enable_integration_api: true` in `config.yml`;

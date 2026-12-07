@@ -15,12 +15,15 @@ in the playbook.
 | 7 | "Session is authenticated" failed | `/api/v1/auth/me` is in ProxCenter's middleware allow-list but has **no route** (404) | use NextAuth's `/api/auth/session` and assert `user.role == super_admin` |
 | 8 | Debugging the login showed **no cookies** in curl's jar | curl writes HttpOnly cookies as `#HttpOnly_…` lines, which my filter treated as comments | strip the prefix before reading names; the session cookies (`__Secure-next-auth.session-token`, `__Host-next-auth.csrf-token`) were there all along |
 | 9 | Upstream sizing disagrees | the docs say 2 GB / 10 GB, the README 4 GB / 40 GB, and the installer warns below ~1.9 GB | follow the README "small" profile: 2 vCPU / 4 GB / 40 GB |
-| 10 | Pangolin: unclear whether an `https` target with a self-signed cert is verified | not documented | see [04](04-pangolin.md): test, then use the target's TLS options or give ProxCenter a real cert (ACME DNS-01) |
+| 10 | Pangolin: unclear whether an `https` target with a self-signed cert is verified | not documented | tested: it is accepted, no extra settings needed |
 | 11 | `[WARNING]: Module remote_tmp /root/.ansible/tmp did not exist` | first `become` on a fresh VM | harmless; Ansible creates it |
 | 12 | Publishing the blog printed a PHP stack trace from `w3-total-cache/UsageStatistics_Source_AccessLog.php` | the W3 Total Cache plugin's `shutdown` hook fails under wp-cli (no web request/access log) | harmless: the post was created; re-running finds it by its meta marker and updates it (no duplicate) |
+| 13 | Public URL gave **502 Bad Gateway** (ProxCenter logged nothing) | the Pangolin target method was `http` while the port was 443, so plain HTTP hit a TLS listener and was dropped | `tcpdump` on the VM showed ~300-byte cleartext requests (`Host:`, `X-Forwarded-Proto: https`) instead of TLS handshakes; set the target method to **https** |
+| 14 | Wrong firewall advice in my first draft | I assumed the newt connector was 192.168.0.250; the capture showed it at 192.168.7.110 on the mgmt VLAN | docs fixed; check the source IP in a capture before writing firewall rules |
 
 ## Debugging tips
 - Container logs: `ssh … debian@192.168.7.30 'sudo docker logs --tail 100 proxcenter-frontend'`
 - Status without logging in: `curl -sk https://192.168.7.30/api/health`
 - Check the Proxmox CA chain: `openssl verify -CAfile ansible/files/pve-root-ca.pem <(echo | openssl s_client -connect 192.168.7.13:8006 2>/dev/null | openssl x509)`
 - What the service account can do: `pvesh get /access/permissions --userid proxcenter@pve --path /`
+- Where proxied traffic comes from, and is it TLS? `sudo tcpdump -ni eth0 -A 'tcp port 443'` on the VM: readable headers mean the proxy is speaking HTTP to an HTTPS port

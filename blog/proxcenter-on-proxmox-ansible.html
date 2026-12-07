@@ -12,7 +12,7 @@
                │ Pangolin (VPS) │  TLS + Pangolin SSO in front
                └───────┬────────┘
                        │ WireGuard tunnel
-              newt @ 192.168.0.250 (LAN)
+              newt @ 192.168.7.110 (mgmt VLAN)
                        │ https :443
  mgmt VLAN 7 ──────────▼─────────────────────────────────────
   VM 180 "proxcenter" 192.168.7.30  (clone of sealed template 9131)
@@ -155,11 +155,11 @@ Datastore.Audit Datastore.AllocateSpace Sys.Audit Pool.Audit SDN.Audit SDN.Use</
 <p><code>*.mgmt.alshowto.com</code> already points at my Pangolin server, and ProxCenter's <code>NEXTAUTH_URL</code> and <code>APP_URL</code> are set to the public name, so all that's left is the resource:</p>
 <ol>
 <li><strong>Resources → Add Resource → HTTP</strong>: subdomain <code>proxcenter</code>, domain <code>mgmt.alshowto.com</code>.</li>
-<li><strong>Target</strong>: the LAN site (newt on 192.168.0.250), method <code>https</code>, <code>192.168.7.30</code>, port <code>443</code>.</li>
+<li><strong>Target</strong>: the mgmt site (newt on 192.168.7.110), method <strong><code>https</code></strong>, <code>192.168.7.30</code>, port <code>443</code>. Not the default <code>http</code>: see failure 12 below.</li>
 <li><strong>Authentication</strong>: leave Pangolin SSO on and limit it to your user. ProxCenter controls the whole cluster, so its own login shouldn't be the only door facing the internet. Optionally add a <em>Bypass Auth</em> rule for the path <code>api/health</code> for monitoring.</li>
-<li><strong>Firewall</strong>: allow newt (192.168.0.250) to reach 192.168.7.30 on TCP 443, and nothing else from outside the management VLAN.</li>
+<li><strong>Firewall</strong>: my newt is on the mgmt VLAN, so no rule was needed. If yours lives elsewhere, allow only it to reach 192.168.7.30 on TCP 443.</li>
 </ol>
-<p>Two things to test, because Pangolin's docs don't cover them. First, whether an <code>https</code> target with a self-signed certificate is verified: if you get a 502, check the target's TLS options, or give ProxCenter a real certificate (Settings → HTTPS supports ACME DNS-01). Second, whether VM consoles work through the proxy, since they use WebSockets.</p>
+<p>Pangolin's docs don't say whether an <code>https</code> target with a self-signed certificate is verified. In practice it was accepted, with no extra settings. Do test a VM console through the proxy, since consoles use WebSockets.</p>
 
 <h2>Day 2</h2>
 <table>
@@ -185,8 +185,9 @@ Datastore.Audit Datastore.AllocateSpace Sys.Audit Pool.Audit SDN.Audit SDN.Use</
 <tr><td>7</td><td>"Session is authenticated" failed</td><td><code>/api/v1/auth/me</code> is in ProxCenter's middleware allow-list but has no route (404)</td><td>Use NextAuth's <code>/api/auth/session</code> and assert <code>role == super_admin</code></td></tr>
 <tr><td>8</td><td>Debugging the login showed no cookies</td><td>curl writes HttpOnly cookies as <code>#HttpOnly_…</code> lines, which my filter skipped as comments</td><td>Strip the prefix; the session cookie was there all along</td></tr>
 <tr><td>9</td><td>Sizing guidance disagrees</td><td>Docs say 2 GB / 10 GB; README says 4 GB / 40 GB</td><td>Use the README's "small" profile</td></tr>
-<tr><td>10</td><td>Pangolin and self-signed <code>https</code> targets</td><td>Not documented</td><td>Test it; use the target's TLS options or give ProxCenter a real certificate</td></tr>
+<tr><td>10</td><td>Pangolin and self-signed <code>https</code> targets</td><td>Not documented</td><td>Tested: accepted as-is</td></tr>
 <tr><td>11</td><td>Publishing this post printed a PHP stack trace</td><td>W3 Total Cache's shutdown hook fails under wp-cli</td><td>Harmless; the publisher finds the post by a meta marker, so a re-run updates instead of duplicating</td></tr>
+<tr><td>12</td><td>The public URL returned <strong>502 Bad Gateway</strong>, and ProxCenter logged nothing</td><td>The Pangolin target method was <code>http</code> with port 443, so plain HTTP hit a TLS listener and was dropped</td><td><code>tcpdump</code> on the VM showed readable headers (<code>Host:</code>, <code>X-Forwarded-Proto: https</code>) where a TLS handshake should be. Set the target method to <code>https</code></td></tr>
 </tbody></table>
 <p>How I debugged secrets without leaking them: the secret goes over SSH <strong>stdin</strong> into a one-off script on the VM, and the script prints only status codes and cookie <em>names</em>. Nothing sensitive reaches a terminal, a log or a process list.</p>
 
