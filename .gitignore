@@ -1,0 +1,9 @@
+.env
+logs/
+*.retry
+__pycache__/
+# encrypted, but holds real secrets: never publish
+ansible/group_vars/all/vault.yml
+# cluster CA fetched per site
+ansible/files/pve-root-ca.pem
+backups/

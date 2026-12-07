@@ -1,0 +1,70 @@
+---
+- name: "{{ proxcenter_dir }}"
+  ansible.builtin.file: {path: "{{ proxcenter_dir }}", state: directory, mode: "0750"}
+
+- name: Compose file (vendored from proxcenter-ui v{{ proxcenter_version }}, unchanged)
+  ansible.builtin.copy:
+    src: docker-compose.yml
+    dest: "{{ proxcenter_dir }}/docker-compose.yml"
+    mode: "0644"
+  register: _compose
+
+- name: .env from the vault (0600)
+  ansible.builtin.template:
+    src: proxcenter.env.j2
+    dest: "{{ proxcenter_dir }}/.env"
+    mode: "0600"
+  register: _env
+  no_log: true
+
+- name: Proxmox cluster CA
+  ansible.builtin.copy:
+    src: "{{ pve_ca_file }}"
+    dest: "{{ proxcenter_dir }}/pve-root-ca.pem"
+    mode: "0644"
+  register: _ca
+  when: _have_ca
+
+- name: Compose override that trusts the CA
+  ansible.builtin.template:
+    src: docker-compose.override.yml.j2
+    dest: "{{ proxcenter_dir }}/docker-compose.override.yml"
+    mode: "0644"
+  register: _override
+  when: _have_ca
+
+- name: Docker volumes (external in the compose file)
+  ansible.builtin.shell: |
+    set -e
+    for v in proxcenter_data postgres_data; do
+      docker volume inspect "$v" >/dev/null 2>&1 || { docker volume create "$v" >/dev/null; echo "created $v"; }
+    done
+  register: _vol
+  changed_when: "'created' in _vol.stdout"
+
+- name: proxcenter_data owned by the app user (uid 1001), as the upstream installer does
+  ansible.builtin.command: >-
+    docker run --rm --user root --entrypoint ""
+    -v proxcenter_data:/app/data
+    ghcr.io/adminsyspro/proxcenter-frontend:{{ proxcenter_version }}@{{ proxcenter_image_digest }}
+    sh -c "mkdir -p /app/data && chown -R 1001:1001 /app/data"
+  when: _vol is changed
+
+- name: Pull pinned images
+  ansible.builtin.command: docker compose pull --quiet
+  args: {chdir: "{{ proxcenter_dir }}"}
+  changed_when: false
+
+- name: Start / update the stack
+  ansible.builtin.command: docker compose up -d --remove-orphans
+  args: {chdir: "{{ proxcenter_dir }}"}
+  register: _up
+  changed_when: "'Started' in _up.stderr or 'Recreated' in _up.stderr or 'Created' in _up.stderr"
+
+- name: Wait for /api/health
+  ansible.builtin.uri:
+    url: "http://{{ proxcenter_http_bind }}/api/health"
+  register: _health
+  until: _health.status == 200
+  retries: 60
+  delay: 3

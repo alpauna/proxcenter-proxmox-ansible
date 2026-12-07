@@ -1,0 +1,191 @@
+<p>Proxmox's own web UI is great for a single node and good enough for a cluster. Once you have several clusters, a backup server, Ceph, and a pile of VLANs, though, you start wanting something like vCenter: one console across all of it. <strong><a href="https://github.com/adminsyspro/proxcenter-ui">ProxCenter</a></strong> is an open-source (AGPL-3.0) attempt at exactly that. It's a Next.js app with PostgreSQL that talks to Proxmox VE and Proxmox Backup Server <em>only through their APIs</em>, so nothing gets installed on the hypervisors.</p>
+
+<p>This post deploys ProxCenter Community 1.5.1 as a VM <em>inside</em> my Proxmox cluster, on the management VLAN. It builds on the sealed cloud-init template from my <a href="https://alshowto.com/proxmox-cloud-init-template-ansible/">previous post</a>. The upstream install is a one-liner, <code>curl … | sudo bash</code>, and I didn't use it. Everything is done with <strong>Ansible</strong> instead: secrets in <strong>Ansible Vault</strong>, images pinned by digest, a least-privilege Proxmox account with an expiring token, and TLS to Proxmox actually verified. It's published through a <strong>Pangolin</strong> reverse proxy at <code>proxcenter.mgmt.alshowto.com</code>. As usual, every error I hit is listed at the end, with the fix.</p>
+
+<h2>What we are building</h2>
+<pre><code>                    Internet
+                       │  https://proxcenter.mgmt.alshowto.com
+               ┌───────▼────────┐
+               │ Pangolin (VPS) │  TLS + Pangolin SSO in front
+               └───────┬────────┘
+                       │ WireGuard tunnel
+              newt @ 192.168.0.250 (LAN)
+                       │ https :443
+ mgmt VLAN 7 ──────────▼─────────────────────────────────────
+  VM 180 "proxcenter" 192.168.7.30  (clone of sealed template 9131)
+   ├─ proxcenter-frontend  1.5.1@sha256:87a8…   :443, :3000 loopback only
+   └─ proxcenter-postgres  16-alpine@sha256:f2f9…
+                       │ https :8006, TLS VERIFIED, token proxcenter@pve!proxcenter
+  Proxmox VE 9.3 cluster (4 nodes, Ceph)</code></pre>
+
+<h2>Why not just run the installer?</h2>
+<p>I read the upstream installer from top to bottom before deciding. It's a reasonable script, but for a tool that will hold the keys to my whole cluster I wanted more control:</p>
+<table>
+<thead><tr><th>Upstream installer</th><th>This build</th></tr></thead>
+<tbody>
+<tr><td>Remote script piped into a root shell</td><td>Ansible tasks you can read first</td></tr>
+<tr><td>Docker apt key downloaded; fingerprint not checked</td><td>Fingerprint <code>9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88</code> asserted</td></tr>
+<tr><td>Compose file from the <code>main</code> branch; images at <code>:latest</code></td><td>Compose file vendored from tag <strong>v1.5.1</strong>; images pinned <strong>by digest</strong></td></tr>
+<tr><td>Secrets generated on the VM only</td><td>Secrets generated into <strong>Ansible Vault</strong>, so the VM is rebuildable</td></tr>
+<tr><td>First-run setup page open to whoever gets there first</td><td>Guarded by <code>PROXCENTER_SETUP_TOKEN</code>; Ansible creates the admin immediately</td></tr>
+<tr><td>Docs' quick start uses a <code>root@pam</code> token, and the form defaults to "Ignore TLS errors"</td><td>Dedicated <code>proxcenter@pve</code>, no node-admin rights, token expires in a year, TLS verified</td></tr>
+<tr><td>SSH host key trusted on first connect</td><td>Host key read through the guest agent and pinned before the first SSH</td></tr>
+</tbody></table>
+
+<h2>Prerequisites</h2>
+<ul>
+<li>The sealed Debian 13 template (VMID 9131) and its Ansible SSH key <code>~/.ssh/id_ed25519_pve_template</code>, both from the <a href="https://alshowto.com/proxmox-cloud-init-template-ansible/">previous post</a>. Every clone already trusts that key, and password login is disabled.</li>
+<li>A Proxmox API token for the deploy, already in the previous project's vault (the setup script copies it).</li>
+<li>Ansible, curl, openssl and python3-yaml on the workstation.</li>
+<li>A free IP on the management VLAN. Mine is VLAN 7, <code>192.168.7.30/24</code>, gateway <code>192.168.7.1</code>.</li>
+</ul>
+
+<h2>Step 1: Project layout and settings</h2>
+<pre><code>ProxCenter/
+├── .env                      PROXMOX_HOST, PROXMOX_NODE, PROXMOX_API_TOKEN_ID (no secrets)
+├── ansible/
+│   ├── deploy-proxcenter.yml   play 1: Proxmox API → VM;  play 2: VM → Docker, ProxCenter, bootstrap
+│   ├── group_vars/all/main.yml every setting (VMID, VLAN, IP, versions, digests, privileges)
+│   ├── group_vars/all/vault.yml ENCRYPTED secrets (never committed)
+│   ├── files/docker-compose.yml upstream v1.5.1, unchanged
+│   └── tasks/ pve_vm.yml docker.yml proxcenter.yml bootstrap.yml pve_token.yml
+└── scripts/ 00-prereqs 01-fetch-pve-ca 02-vault-setup deploy verify backup upgrade destroy</code></pre>
+<p>The interesting part of <code>group_vars/all/main.yml</code>:</p>
+<pre><code>vm_id: 180
+vm_cores: 2                    # upstream "small" sizing: 2 vCPU / 4 GB / 40 GB
+vm_memory: 4096
+vm_disk_size: 40G
+vm_vlan: 7
+vm_ip: 192.168.7.30
+proxcenter_version: "1.5.1"
+proxcenter_image_digest: "sha256:87a80a42ea93dd79b3c48f72ea199e66284e015e10ee835cb7269e85fbc8b908"
+postgres_image: "postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
+proxcenter_public_url: "https://proxcenter.mgmt.alshowto.com"
+proxcenter_http_bind: "127.0.0.1:3000"   # plain HTTP never leaves the VM</code></pre>
+
+<h2>Step 2: Every secret in Ansible Vault</h2>
+<pre><code>scripts/02-vault-setup.sh</code></pre>
+<p>The script creates a random vault password in <code>~/.config/ansible/proxcenter.vault-pass</code> (mode 0600, outside the repo; put it in your password manager). It then generates every secret and encrypts them into <code>vault.yml</code>, shredding the plaintext. It refuses to overwrite an existing vault.</p>
+<table>
+<thead><tr><th>Vault variable</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><code>vault_pve_token_id/secret</code></td><td>The deploy's Proxmox API token</td></tr>
+<tr><td><code>vault_proxcenter_admin_password</code></td><td>ProxCenter web login (28 random characters)</td></tr>
+<tr><td><code>vault_proxcenter_setup_token</code></td><td>Protects the first-run setup endpoint</td></tr>
+<tr><td><code>vault_proxcenter_app_secret</code></td><td>ProxCenter encrypts stored credentials with it. <strong>Lose it and saved connections are unreadable.</strong></td></tr>
+<tr><td><code>vault_proxcenter_nextauth_secret</code></td><td>Signs login sessions</td></tr>
+<tr><td><code>vault_proxcenter_postgres_password</code></td><td>Database password</td></tr>
+</tbody></table>
+<p>The one secret that is deliberately <em>not</em> in the vault is ProxCenter's own Proxmox token. Ansible creates it and passes it straight to ProxCenter with <code>no_log: true</code>, and ProxCenter stores it encrypted. It never touches the workstation's disk.</p>
+
+<h2>Step 3: The Proxmox cluster CA</h2>
+<pre><code>scripts/01-fetch-pve-ca.sh root@pve3    # or paste /etc/pve/pve-root-ca.pem from a node shell</code></pre>
+<p>ProxCenter's connection form has an "ignore TLS errors" switch, and it's on by default, because every Proxmox cluster signs its node certificates with its own private CA. I wanted it off. There's no CA field in ProxCenter, but it's a Node.js app, and Node honours <code>NODE_EXTRA_CA_CERTS</code>. So the playbook mounts the cluster CA into the container through a compose override:</p>
+<pre><code>services:
+  frontend:
+    environment:
+      - NODE_EXTRA_CA_CERTS=/etc/proxcenter/pve-root-ca.pem
+    volumes:
+      - ./pve-root-ca.pem:/etc/proxcenter/pve-root-ca.pem:ro</code></pre>
+<p>The catch: you can't get the CA over the API, and port 8006 serves only the leaf certificate. So the script copies <code>/etc/pve/pve-root-ca.pem</code> from a node and then checks the live certificate against it with <code>openssl verify</code>. If the file is missing, the deploy still runs but <em>skips</em> the connection rather than quietly going insecure.</p>
+
+<h2>Step 4: Deploy</h2>
+<pre><code>scripts/00-prereqs.sh
+scripts/deploy.sh</code></pre>
+
+<h3>Play 1: the VM, over the Proxmox API</h3>
+<ul>
+<li>Refuse if VMID 180 exists without the <code>proxcenter</code> tag, and refuse if something already answers on 192.168.7.30.</li>
+<li>Full-clone template 9131 to VM 180 on Ceph, then set 2 vCPU / 4 GB, <code>net0: virtio,bridge=vmbr0,tag=7</code>, a static <code>ipconfig0</code>, DNS, tags and <code>onboot</code>. Grow the disk to 40 GB and start it.</li>
+<li>Wait for the guest agent and for <code>cloud-init status --wait</code>.</li>
+<li><strong>Pin the SSH host key without trusting the network</strong>: read <code>/etc/ssh/ssh_host_ed25519_key.pub</code> through the guest agent (an authenticated API call), write it to <code>~/.ssh/known_hosts.proxcenter</code>, and connect with <code>StrictHostKeyChecking=yes</code>. The template's seal step gives every clone fresh host keys, so this is the only honest way to learn them.</li>
+</ul>
+
+<h3>Play 2: Docker and ProxCenter, on the VM</h3>
+<pre><code>- name: Docker apt key
+  ansible.builtin.get_url:
+    url: "https://download.docker.com/linux/debian/gpg"
+    dest: /etc/apt/keyrings/docker.asc
+- name: Read the key's fingerprint
+  ansible.builtin.command: gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc
+  register: _fpr
+- name: Fingerprint must be Docker's published one
+  ansible.builtin.assert:
+    that: "'9DC858229FC7DD38854AE2D88D81803C0EBFCD88' in _fpr.stdout"</code></pre>
+<p>Then a deb822 <code>docker.sources</code>, Docker CE and the compose plugin, and log rotation in <code>daemon.json</code>, because containers' JSON logs are unbounded by default. ProxCenter goes into <code>/opt/proxcenter</code>: the vendored compose file, a <code>.env</code> rendered from the vault (0600 root), the CA plus the override, the external volumes (with <code>proxcenter_data</code> chowned to uid 1001, as the installer does), then <code>docker compose pull</code> and <code>up -d</code>. The image tag in <code>.env</code> is <code>VERSION=1.5.1@sha256:87a8…</code>, so Docker pulls exactly that build.</p>
+
+<h3>Bootstrap: admin, Proxmox account, connection</h3>
+<ol>
+<li><strong>First admin.</strong> <code>POST /api/v1/auth/setup</code> with header <code>x-setup-token</code> from the vault. On a re-run, ProxCenter answers "already completed" and the play moves on.</li>
+<li><strong>Login.</strong> ProxCenter uses NextAuth credentials: <code>GET /api/auth/csrf</code>, then <code>POST /api/auth/callback/credentials</code>, and pass the cookies on. The play asserts <code>/api/auth/session</code> reports <code>super_admin</code>.</li>
+<li><strong>Least-privilege Proxmox account.</strong> Over the Proxmox API: role <code>ProxCenter</code>, user <code>proxcenter@pve</code> (no password), ACL on <code>/</code>, and a token that expires in 365 days.</li>
+<li><strong>Connection.</strong> <code>POST /api/v1/connections</code> with <code>{"type":"pve","baseUrl":"https://192.168.7.13:8006","insecureTLS":false,"apiToken":"proxcenter@pve!proxcenter=…"}</code>. ProxCenter checks the token against <code>/version</code> and detects Ceph by itself.</li>
+</ol>
+<p>The role grants what Community Edition needs: inventory, power, console, VM configuration, snapshots, backups, migration within the cluster, cloning, and storage/Ceph/SDN views.</p>
+<pre><code>VM.Audit VM.PowerMgmt VM.Console VM.Clone VM.Allocate VM.Migrate VM.Backup
+VM.Snapshot VM.Snapshot.Rollback VM.GuestAgent.Audit
+VM.Config.CDROM VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType
+VM.Config.Memory VM.Config.Network VM.Config.Options
+Datastore.Audit Datastore.AllocateSpace Sys.Audit Pool.Audit SDN.Audit SDN.Use</code></pre>
+<p>It deliberately does <strong>not</strong> grant <code>Sys.Modify</code> (node packages and networking), <code>Sys.PowerMgmt</code> (rebooting nodes), <code>Sys.Incoming</code> or <code>Permissions.Modify</code>. A web app on the internet, even behind SSO, shouldn't be able to reboot my hypervisors or grant itself more rights. The few screens that need those privileges will show permission errors, and that's fine. Rotating the token is one command: <code>scripts/deploy.sh -e rotate_pve_token=true</code>. It deletes the old token, creates a new one and <code>PATCH</code>es it into ProxCenter.</p>
+
+<h2>Step 5: Verify</h2>
+<pre><code>$ scripts/verify.sh
+==> Proxmox
+ OK VM 180 running (running 1)
+ OK VM on VLAN 7
+ OK proxcenter@pve has no Sys.Modify / Sys.PowerMgmt / Permissions.Modify
+==> VM / containers
+ OK frontend healthy
+ OK postgres healthy
+ OK frontend image is the pinned digest
+ OK port 3000 bound to loopback only
+ OK .env is 0600 root
+==> HTTPS
+ OK https://192.168.7.30/api/health answers 200
+==> ProxCenter -> Proxmox connection
+ OK connection 'pve-cluster' present
+ OK connection verifies TLS (insecureTLS=False)</code></pre>
+<p>Your login is in the vault: <code>scripts/show-admin-password.sh</code>.</p>
+
+<h2>Step 6: Publish through Pangolin</h2>
+<p><code>*.mgmt.alshowto.com</code> already points at my Pangolin server, and ProxCenter's <code>NEXTAUTH_URL</code> and <code>APP_URL</code> are set to the public name, so all that's left is the resource:</p>
+<ol>
+<li><strong>Resources → Add Resource → HTTP</strong>: subdomain <code>proxcenter</code>, domain <code>mgmt.alshowto.com</code>.</li>
+<li><strong>Target</strong>: the LAN site (newt on 192.168.0.250), method <code>https</code>, <code>192.168.7.30</code>, port <code>443</code>.</li>
+<li><strong>Authentication</strong>: leave Pangolin SSO on and limit it to your user. ProxCenter controls the whole cluster, so its own login shouldn't be the only door facing the internet. Optionally add a <em>Bypass Auth</em> rule for the path <code>api/health</code> for monitoring.</li>
+<li><strong>Firewall</strong>: allow newt (192.168.0.250) to reach 192.168.7.30 on TCP 443, and nothing else from outside the management VLAN.</li>
+</ol>
+<p>Two things to test, because Pangolin's docs don't cover them. First, whether an <code>https</code> target with a self-signed certificate is verified: if you get a 502, check the target's TLS options, or give ProxCenter a real certificate (Settings → HTTPS supports ACME DNS-01). Second, whether VM consoles work through the proxy, since they use WebSockets.</p>
+
+<h2>Day 2</h2>
+<table>
+<thead><tr><th>Task</th><th>Command</th></tr></thead>
+<tbody>
+<tr><td>Encrypted database backup</td><td><code>scripts/backup.sh</code> → <code>backups/proxcenter-&lt;date&gt;.sql.gz.vault</code></td></tr>
+<tr><td>Upgrade (resolves and pins the new digest; diffs the compose file)</td><td><code>scripts/backup.sh &amp;&amp; scripts/upgrade.sh 1.5.2</code></td></tr>
+<tr><td>Rotate the Proxmox token</td><td><code>scripts/deploy.sh -e rotate_pve_token=true</code></td></tr>
+<tr><td>Remove everything (tag-guarded, asks for the VMID)</td><td><code>scripts/destroy.sh</code></td></tr>
+</tbody></table>
+<p>The backup is a <code>pg_dump</code> streamed over SSH and encrypted with the same vault password before it's written. The dump contains connection credentials encrypted with <code>APP_SECRET</code>, which is why both the dump and that secret stay in the vault. My test backup was 170 KB and decrypted back to all 83 tables.</p>
+
+<h2>Failures and workarounds</h2>
+<table>
+<thead><tr><th>#</th><th>What went wrong</th><th>Why</th><th>Fix</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>The official install is <code>curl … | sudo bash</code></td><td>The compose file comes from <code>main</code>, images from <code>:latest</code>, and Docker's key fingerprint isn't checked</td><td>Same steps in Ansible: tag-vendored compose file, digest-pinned images, fingerprint asserted</td></tr>
+<tr><td>2</td><td>The connection form defaults to "Ignore TLS errors"</td><td>Proxmox uses a private cluster CA, and ProxCenter has no CA field</td><td>Mount the CA and set <code>NODE_EXTRA_CA_CERTS</code></td></tr>
+<tr><td>3</td><td>The CA can't be fetched remotely</td><td>Not exposed by the API; port 8006 sends only the leaf certificate</td><td>Copy <code>/etc/pve/pve-root-ca.pem</code> once, verify it against the live certificate, and skip the connection if it's missing</td></tr>
+<tr><td>4</td><td>"Create the first admin" failed, output hidden</td><td><code>no_log</code> (correctly) hides a body that contains the password</td><td>Probe the same endpoint with an empty body and no token: it returned <strong>HTTP 308</strong></td></tr>
+<tr><td>5</td><td>Every API call to <code>http://127.0.0.1:3000</code> got a 308 to https</td><td>With <code>TLS_ENABLED=true</code>, only <code>/api/health</code> is served over HTTP, so the health wait passed and the next call failed</td><td>Call the API on <code>https://127.0.0.1:443</code>, trusting ProxCenter's own certificate read from loopback (<code>ca_path</code>), so it's still verified</td></tr>
+<tr><td>6</td><td>YAML syntax error after my edit</td><td>My scripted edit inserted <code>ca_path</code> twice on nested tasks</td><td>Fixed it, and now check YAML with <code>yaml.safe_load</code> before re-running</td></tr>
+<tr><td>7</td><td>"Session is authenticated" failed</td><td><code>/api/v1/auth/me</code> is in ProxCenter's middleware allow-list but has no route (404)</td><td>Use NextAuth's <code>/api/auth/session</code> and assert <code>role == super_admin</code></td></tr>
+<tr><td>8</td><td>Debugging the login showed no cookies</td><td>curl writes HttpOnly cookies as <code>#HttpOnly_…</code> lines, which my filter skipped as comments</td><td>Strip the prefix; the session cookie was there all along</td></tr>
+<tr><td>9</td><td>Sizing guidance disagrees</td><td>Docs say 2 GB / 10 GB; README says 4 GB / 40 GB</td><td>Use the README's "small" profile</td></tr>
+<tr><td>10</td><td>Pangolin and self-signed <code>https</code> targets</td><td>Not documented</td><td>Test it; use the target's TLS options or give ProxCenter a real certificate</td></tr>
+<tr><td>11</td><td>Publishing this post printed a PHP stack trace</td><td>W3 Total Cache's shutdown hook fails under wp-cli</td><td>Harmless; the publisher finds the post by a meta marker, so a re-run updates instead of duplicating</td></tr>
+</tbody></table>
+<p>How I debugged secrets without leaking them: the secret goes over SSH <strong>stdin</strong> into a one-off script on the VM, and the script prints only status codes and cookie <em>names</em>. Nothing sensitive reaches a terminal, a log or a process list.</p>
+
+<h2>Wrap-up</h2>
+<p>ProxCenter Community gives a Proxmox homelab or small shop a genuinely useful single pane of glass. It's also a tool that can power off and delete every VM you own, so treat it like one: its own VM on the management network, a scoped and expiring token, verified TLS, SSO in front, secrets in a vault, and versions you chose rather than whatever <code>latest</code> happened to be that day. The whole thing rebuilds from scratch with one command.</p>

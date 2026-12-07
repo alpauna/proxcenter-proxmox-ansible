@@ -1,0 +1,140 @@
+---
+# Clone the sealed template into the ProxCenter VM (idempotent: skips if it exists).
+- name: List VMs
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/cluster/resources?type=vm"
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _res
+
+- name: Find existing VM {{ vm_id }} and template {{ template_vmid }}
+  ansible.builtin.set_fact:
+    _existing: "{{ _res.json.data | selectattr('vmid', 'equalto', vm_id | int) | list }}"
+    _tmpl: "{{ _res.json.data | selectattr('vmid', 'equalto', template_vmid | int) | list }}"
+
+- name: The template must exist and be a template
+  ansible.builtin.assert:
+    that: _tmpl | length == 1 and _tmpl[0].template | default(0) == 1
+    fail_msg: "Template {{ template_vmid }} not found -- build it with DebianCloudInit first"
+    quiet: true
+
+- name: An existing VM {{ vm_id }} must be ours (tag proxcenter)
+  ansible.builtin.assert:
+    that: "'proxcenter' in (_existing[0].tags | default('')).split(';')"
+    fail_msg: "VMID {{ vm_id }} exists and is not tagged 'proxcenter' -- refusing to touch it"
+    quiet: true
+  when: _existing | length > 0
+
+- name: Create the VM
+  when: _existing | length == 0
+  block:
+    - name: Static IP must be free
+      ansible.builtin.command: "ping -c 2 -W 1 {{ vm_ip }}"
+      register: _ping
+      changed_when: false
+      failed_when: _ping.rc == 0
+
+    - name: Full clone {{ template_vmid }} -> {{ vm_id }} ({{ vm_name }})
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/nodes/{{ _tmpl[0].node }}/qemu/{{ template_vmid }}/clone"
+        method: POST
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate_certs }}"
+        body_format: json
+        body: {newid: "{{ vm_id | int }}", name: "{{ vm_name }}", full: 1, target: "{{ pve_node }}"}
+      register: _clone
+
+    - ansible.builtin.include_tasks: pve_wait_task.yml
+      vars: {pve_upid: "{{ _clone.json.data }}"}
+
+    - name: Size, network (VLAN {{ vm_vlan }}), static IP, tags
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ vm_id }}/config"
+        method: PUT
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate_certs }}"
+        body_format: json
+        body:
+          cores: "{{ vm_cores | int }}"
+          memory: "{{ vm_memory | int }}"
+          net0: "virtio,bridge={{ vm_bridge }},tag={{ vm_vlan }}"
+          ipconfig0: "ip={{ vm_ip }}/{{ vm_prefix }},gw={{ vm_gateway }}"
+          nameserver: "{{ vm_nameservers }}"
+          searchdomain: "{{ vm_searchdomain }}"
+          tags: "{{ vm_tags }}"
+          onboot: "{{ vm_onboot | int }}"
+          description: "ProxCenter {{ proxcenter_version }} (Community) -- managed by ~/Claude/ProxCenter/ansible. Public URL {{ proxcenter_public_url }}"
+
+    - name: Grow disk to {{ vm_disk_size }}
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ vm_id }}/resize"
+        method: PUT
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate_certs }}"
+        body_format: json
+        body: {disk: scsi0, size: "{{ vm_disk_size }}"}
+      register: _resize
+
+    - ansible.builtin.include_tasks: pve_wait_task.yml
+      vars: {pve_upid: "{{ _resize.json.data }}"}
+      when: _resize.json.data is string and _resize.json.data.startswith('UPID')
+
+- name: Current status
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ vm_id }}/status/current"
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _st
+
+- name: Start the VM
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ vm_id }}/status/start"
+    method: POST
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _start
+  when: _st.json.data.status != 'running'
+
+- ansible.builtin.include_tasks: pve_wait_task.yml
+  vars: {pve_upid: "{{ _start.json.data }}"}
+  when: _start is not skipped
+
+- name: Wait for the guest agent
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/nodes/{{ pve_node }}/qemu/{{ vm_id }}/agent/ping"
+    method: POST
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+  register: _aping
+  until: _aping.status == 200
+  retries: 60
+  delay: 5
+  failed_when: false
+
+- name: Wait for cloud-init to have generated the SSH host keys
+  ansible.builtin.include_tasks: pve_agent_exec.yml
+  vars: {agent_vmid: "{{ vm_id }}", agent_cmd: [cloud-init, status, --wait]}
+
+# Pin the host key from the authenticated Proxmox API instead of trusting the
+# first SSH connection (no "are you sure you want to continue connecting").
+- name: Read the VM's ed25519 host key through the guest agent
+  ansible.builtin.include_tasks: pve_agent_exec.yml
+  vars: {agent_vmid: "{{ vm_id }}", agent_cmd: [cat, /etc/ssh/ssh_host_ed25519_key.pub]}
+
+- name: Pin it in a dedicated known_hosts file
+  ansible.builtin.copy:
+    dest: "~/.ssh/known_hosts.proxcenter"
+    content: "{{ vm_ip }} {{ agent_result.split()[0] }} {{ agent_result.split()[1] }}\n"
+    mode: "0600"
+
+- name: Wait for SSH on {{ vm_ip }}
+  ansible.builtin.wait_for: {host: "{{ vm_ip }}", port: 22, timeout: 300}
+
+- name: Register the VM for the next plays
+  ansible.builtin.add_host:
+    name: proxcenter_vm
+    ansible_host: "{{ vm_ip }}"
+    ansible_user: "{{ vm_user }}"
+    ansible_ssh_private_key_file: "{{ ansible_key_private | expanduser }}"
+    ansible_ssh_common_args: "-o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts.proxcenter"
+    ansible_python_interpreter: /usr/bin/python3

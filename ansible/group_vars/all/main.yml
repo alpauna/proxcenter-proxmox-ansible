@@ -1,0 +1,65 @@
+---
+# =============================================================================
+# ProxCenter on Proxmox -- site settings. Secrets live ONLY in vault.yml
+# (encrypted, scripts/02-vault-setup.sh). Override anything with -e var=value.
+# =============================================================================
+
+# --- Proxmox API (admin token from the vault, used to deploy) -----------------
+pve_host: "{{ lookup('env', 'PROXMOX_HOST') }}"
+pve_node: "{{ lookup('env', 'PROXMOX_NODE') | default('pve3', true) }}"
+pve_api: "https://{{ pve_host }}:8006/api2/json"
+pve_validate_certs: false     # control node -> PVE (same as DebianCloudInit); ProxCenter -> PVE IS verified
+pve_headers:
+  Authorization: "PVEAPIToken={{ vault_pve_token_id }}={{ vault_pve_token_secret }}"
+
+# --- The VM (cloned from the sealed DebianCloudInit template) -----------------
+template_vmid: 9131           # debian13-cloud-v2
+vm_id: 180
+vm_name: proxcenter
+vm_cores: 2                   # ProxCenter "small" sizing: 2 vCPU / 4 GB / 40 GB (<= 50 nodes)
+vm_memory: 4096
+vm_disk_size: 40G
+vm_bridge: vmbr0
+vm_vlan: 7                    # mgmt VLAN, next to the Proxmox node addresses
+vm_ip: 192.168.7.30
+vm_prefix: 24
+vm_gateway: 192.168.7.1
+vm_nameservers: "192.168.0.250 1.1.1.1"
+vm_searchdomain: mgmt.alshowto.com
+vm_tags: "proxcenter;mgmt"
+vm_onboot: 1
+vm_user: debian               # template's cloud-init user
+ansible_key_private: "~/.ssh/id_ed25519_pve_template"   # trusted by the template
+
+# --- ProxCenter ----------------------------------------------------------------
+proxcenter_version: "1.5.1"
+proxcenter_image_digest: "sha256:87a80a42ea93dd79b3c48f72ea199e66284e015e10ee835cb7269e85fbc8b908"
+postgres_image: "postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
+proxcenter_dir: /opt/proxcenter
+proxcenter_public_url: "https://proxcenter.mgmt.alshowto.com"   # served by Pangolin
+proxcenter_https_port: 443    # LAN/Pangolin-facing HTTPS (ProxCenter's own cert)
+proxcenter_http_bind: "127.0.0.1:3000"   # plain HTTP only on the VM's loopback
+proxcenter_admin_email: "admin@mgmt.alshowto.com"   # login name; password is in the vault
+proxcenter_admin_name: "ProxCenter Admin"
+proxcenter_offline: false     # true = no version check / catalog refresh to the internet
+
+# --- What ProxCenter may do in Proxmox (least privilege) -----------------------
+# Community features: inventory, dashboards, power, console, config, snapshots,
+# backups, migration inside the cluster, cloning from templates, Ceph/storage views.
+# Deliberately NOT granted: Sys.Modify (node package/network changes),
+# Sys.PowerMgmt (node reboot), Sys.Incoming (cross-cluster), Permissions.Modify.
+pve_proxcenter_user: "proxcenter@pve"
+pve_proxcenter_token: "proxcenter"
+pve_proxcenter_role: "ProxCenter"
+pve_proxcenter_token_days: 365
+pve_proxcenter_privs: >-
+  VM.Audit VM.PowerMgmt VM.Console VM.Clone VM.Allocate VM.Migrate VM.Backup
+  VM.Snapshot VM.Snapshot.Rollback VM.GuestAgent.Audit
+  VM.Config.CDROM VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType
+  VM.Config.Memory VM.Config.Network VM.Config.Options
+  Datastore.Audit Datastore.AllocateSpace Sys.Audit Pool.Audit SDN.Audit SDN.Use
+pve_connection_name: "pve-cluster"
+pve_connection_url: "https://{{ pve_host }}:8006"
+pve_ca_file: "{{ playbook_dir }}/files/pve-root-ca.pem"
+allow_insecure_pve_tls: false # true only if you cannot get the CA (NOT recommended)
+rotate_pve_token: false       # true = new Proxmox token pushed into ProxCenter

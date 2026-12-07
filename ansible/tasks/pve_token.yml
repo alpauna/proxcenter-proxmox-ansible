@@ -1,0 +1,64 @@
+---
+# Runs on the control node (delegated): least-privilege Proxmox user + role +
+# ACL + an expiring token for ProxCenter. The token secret is returned in
+# _pc_token_secret and never written to disk or shown (no_log).
+- name: Role {{ pve_proxcenter_role }} (create or update privileges)
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/access/roles{{ '' if _role_new else '/' ~ pve_proxcenter_role }}"
+    method: "{{ 'POST' if _role_new else 'PUT' }}"
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    body_format: json
+    body: "{{ {'roleid': pve_proxcenter_role, 'privs': pve_proxcenter_privs.split() | join(',')} if _role_new else {'privs': pve_proxcenter_privs.split() | join(',')} }}"
+  vars:
+    _role_new: "{{ pve_proxcenter_role not in (_roles.json.data | map(attribute='roleid') | list) }}"
+  delegate_to: localhost
+
+- name: User {{ pve_proxcenter_user }} (token-only: no password is ever set)
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/access/users"
+    method: POST
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    body_format: json
+    body: {userid: "{{ pve_proxcenter_user }}", comment: "ProxCenter service account (managed by Ansible)"}
+  when: pve_proxcenter_user not in (_users.json.data | map(attribute='userid') | list)
+  delegate_to: localhost
+
+- name: ACL / -> {{ pve_proxcenter_role }}
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/access/acl"
+    method: PUT
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    body_format: json
+    body: {path: "/", users: "{{ pve_proxcenter_user }}", roles: "{{ pve_proxcenter_role }}"}
+  delegate_to: localhost
+
+- name: Remove the previous token (rotation)
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/access/users/{{ pve_proxcenter_user | urlencode }}/token/{{ pve_proxcenter_token }}"
+    method: DELETE
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    status_code: [200, 500]     # 500 = "no such token"
+  delegate_to: localhost
+
+- name: New token, expires in {{ pve_proxcenter_token_days }} days
+  ansible.builtin.uri:
+    url: "{{ pve_api }}/access/users/{{ pve_proxcenter_user | urlencode }}/token/{{ pve_proxcenter_token }}"
+    method: POST
+    headers: "{{ pve_headers }}"
+    validate_certs: "{{ pve_validate_certs }}"
+    body_format: json
+    body:
+      privsep: 0
+      expire: "{{ (now(utc=true).timestamp() + pve_proxcenter_token_days | int * 86400) | int }}"
+      comment: "ProxCenter connection (rotate: scripts/deploy.sh -e rotate_pve_token=true)"
+  register: _tok
+  no_log: true
+  delegate_to: localhost
+
+- ansible.builtin.set_fact:
+    _pc_api_token: "{{ _tok.json.data['full-tokenid'] }}={{ _tok.json.data.value }}"
+  no_log: true

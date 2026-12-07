@@ -1,0 +1,146 @@
+---
+# Runs on the VM against ProxCenter's HTTPS port on loopback. With TLS enabled,
+# ProxCenter 308-redirects plain HTTP (except /api/health) to HTTPS, so the API
+# must be called over HTTPS. Its self-signed certificate is read from loopback
+# (nothing can intercept that) and used as the trust anchor: TLS stays verified.
+- name: Save ProxCenter's own certificate (from loopback)
+  ansible.builtin.shell: >-
+    set -o pipefail;
+    echo | openssl s_client -connect 127.0.0.1:{{ proxcenter_https_port }} 2>/dev/null
+    | openssl x509 > {{ proxcenter_dir }}/proxcenter-self.pem
+  args: {executable: /bin/bash}
+  changed_when: false
+
+- ansible.builtin.set_fact:
+    _pc: "https://127.0.0.1:{{ proxcenter_https_port }}"
+    _pc_ca: "{{ proxcenter_dir }}/proxcenter-self.pem"
+
+- name: Create the first admin (guarded by the setup token from the vault)
+  ansible.builtin.uri:
+    url: "{{ _pc }}/api/v1/auth/setup"
+    ca_path: "{{ _pc_ca }}"
+    method: POST
+    headers: {x-setup-token: "{{ vault_proxcenter_setup_token }}"}
+    body_format: json
+    body: {email: "{{ proxcenter_admin_email }}", password: "{{ vault_proxcenter_admin_password }}", name: "{{ proxcenter_admin_name }}"}
+    status_code: [200, 201, 400]
+  register: _setup
+  no_log: true
+
+- name: Setup result
+  ansible.builtin.assert:
+    that: _setup.status in [200, 201] or 'already' in (_setup.json.error | default(''))
+    fail_msg: "Admin setup failed: HTTP {{ _setup.status }} {{ _setup.json | default('') }}"
+    success_msg: "{{ 'admin created' if _setup.status in [200, 201] else 'admin already exists' }}"
+
+# NextAuth credentials login: csrf token + cookie, then callback -> session cookie
+- name: Login (csrf)
+  ansible.builtin.uri:
+    url: "{{ _pc }}/api/auth/csrf"
+    ca_path: "{{ _pc_ca }}"
+  register: _csrf
+
+- name: Login (credentials)
+  ansible.builtin.uri:
+    url: "{{ _pc }}/api/auth/callback/credentials"
+    ca_path: "{{ _pc_ca }}"
+    method: POST
+    body_format: form-urlencoded
+    body:
+      csrfToken: "{{ _csrf.json.csrfToken }}"
+      email: "{{ proxcenter_admin_email }}"
+      password: "{{ vault_proxcenter_admin_password }}"
+      json: "true"
+    headers: {Cookie: "{{ _csrf.cookies_string }}"}
+    follow_redirects: none
+    status_code: [200, 302]
+  register: _login
+  no_log: true
+
+- ansible.builtin.set_fact:
+    _session_cookie: "{{ _csrf.cookies_string }}; {{ _login.cookies_string }}"
+  no_log: true
+
+# (/api/v1/auth/me is in the middleware allow-list but has no route: 404)
+- name: Session is authenticated
+  ansible.builtin.uri:
+    url: "{{ _pc }}/api/auth/session"
+    ca_path: "{{ _pc_ca }}"
+    headers: {Cookie: "{{ _session_cookie }}"}
+  register: _me
+  no_log: true
+
+- name: Logged in as super admin
+  ansible.builtin.assert:
+    that: (_me.json.user.role | default('')) == 'super_admin'
+    fail_msg: "Login did not produce an admin session"
+    quiet: true
+
+- name: Existing connections
+  ansible.builtin.uri:
+    url: "{{ _pc }}/api/v1/connections?type=pve"
+    ca_path: "{{ _pc_ca }}"
+    headers: {Cookie: "{{ _session_cookie }}"}
+  register: _conns
+  no_log: true
+
+- ansible.builtin.set_fact:
+    _conn: "{{ (_conns.json.data | default(_conns.json) | selectattr('name', 'equalto', pve_connection_name) | list) }}"
+
+- name: Proxmox user/token for ProxCenter
+  when: (_conn | length == 0 or rotate_pve_token | bool) and (_have_ca | bool or allow_insecure_pve_tls | bool)
+  block:
+    - name: Read roles and users
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/access/{{ item }}"
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate_certs }}"
+      loop: [roles, users]
+      register: _acc
+      delegate_to: localhost
+      loop_control: {label: "{{ item }}"}
+
+    - ansible.builtin.include_tasks: pve_token.yml
+      vars:
+        _roles: "{{ _acc.results[0] }}"
+        _users: "{{ _acc.results[1] }}"
+
+    - name: Add the Proxmox connection (TLS verified against the cluster CA)
+      ansible.builtin.uri:
+        url: "{{ _pc }}/api/v1/connections"
+        ca_path: "{{ _pc_ca }}"
+        method: POST
+        headers: {Cookie: "{{ _session_cookie }}"}
+        body_format: json
+        body:
+          name: "{{ pve_connection_name }}"
+          type: pve
+          baseUrl: "{{ pve_connection_url }}"
+          insecureTLS: "{{ allow_insecure_pve_tls | bool }}"
+          apiToken: "{{ _pc_api_token }}"
+        status_code: [200, 201]
+      register: _add
+      no_log: true
+      when: _conn | length == 0
+
+    - name: Rotate the token in the existing connection
+      ansible.builtin.uri:
+        url: "{{ _pc }}/api/v1/connections/{{ _conn[0].id }}"
+        ca_path: "{{ _pc_ca }}"
+        method: PATCH
+        headers: {Cookie: "{{ _session_cookie }}"}
+        body_format: json
+        body: {apiToken: "{{ _pc_api_token }}"}
+      no_log: true
+      when: _conn | length > 0
+
+- name: Connection summary
+  ansible.builtin.uri:
+    url: "{{ _pc }}/api/v1/connections?type=pve"
+    ca_path: "{{ _pc_ca }}"
+    headers: {Cookie: "{{ _session_cookie }}"}
+  register: _conns2
+  no_log: true
+
+- ansible.builtin.debug:
+    msg: "{{ (_conns2.json.data | default(_conns2.json)) | map(attribute='name') | list }} connected; insecureTLS={{ (_conns2.json.data | default(_conns2.json)) | map(attribute='insecureTLS') | list }}"

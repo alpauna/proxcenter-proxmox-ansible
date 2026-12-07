@@ -1,0 +1,35 @@
+---
+# ProxCenter Community on Proxmox, end to end:
+#   1) Proxmox: clone the sealed template -> VM on the mgmt VLAN, pin its SSH host key
+#   2) VM: Docker (verified repo key) + ProxCenter (pinned image digests), secrets from the vault
+#   3) VM: first admin (setup token), least-privilege Proxmox token, TLS-verified connection
+#   ../scripts/deploy.sh    (re-runnable; -e rotate_pve_token=true to rotate the Proxmox token)
+
+- name: "1/2 Proxmox -- ProxCenter VM"
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Is the Proxmox cluster CA available?
+      ansible.builtin.stat: {path: "{{ pve_ca_file }}"}
+      register: _ca_stat
+    - ansible.builtin.set_fact:
+        _have_ca: "{{ _ca_stat.stat.exists }}"
+    - ansible.builtin.debug:
+        msg: "ansible/files/pve-root-ca.pem missing: ProxCenter will be deployed, but the Proxmox connection is SKIPPED until you run scripts/01-fetch-pve-ca.sh (TLS is never silently disabled)."
+      when: not _have_ca and not allow_insecure_pve_tls | bool
+    - ansible.builtin.import_tasks: tasks/pve_vm.yml
+
+- name: "2/2 VM -- Docker, ProxCenter, bootstrap"
+  hosts: proxcenter_vm
+  become: true
+  gather_facts: true
+  vars:
+    _have_ca: "{{ hostvars['localhost']._have_ca }}"
+  tasks:
+    - ansible.builtin.import_tasks: tasks/docker.yml
+    - ansible.builtin.import_tasks: tasks/proxcenter.yml
+    - ansible.builtin.include_tasks: tasks/bootstrap.yml
+    - ansible.builtin.debug:
+        msg:
+          - "ProxCenter {{ proxcenter_version }} is up on https://{{ vm_ip }} (self-signed) and will be {{ proxcenter_public_url }} via Pangolin."
+          - "Login: {{ proxcenter_admin_email }} / password in the vault (scripts/show-admin-password.sh)"

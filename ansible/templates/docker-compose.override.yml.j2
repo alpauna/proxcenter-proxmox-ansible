@@ -1,0 +1,9 @@
+# Managed by Ansible. Lets ProxCenter VERIFY the Proxmox API certificate:
+# Node.js adds this CA to its default trust store (ProxCenter's "secure" mode
+# uses that store; its default "ignore TLS errors" is not used).
+services:
+  frontend:
+    environment:
+      - NODE_EXTRA_CA_CERTS=/etc/proxcenter/pve-root-ca.pem
+    volumes:
+      - ./pve-root-ca.pem:/etc/proxcenter/pve-root-ca.pem:ro
