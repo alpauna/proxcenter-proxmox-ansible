@@ -3,7 +3,7 @@
 Deploys [ProxCenter](https://github.com/adminsyspro/proxcenter-ui) Community Edition
 (AGPL-3.0, a vCenter-style web console for Proxmox VE/PBS) as a VM **inside** the
 Proxmox cluster it manages, then connects it to the cluster. Same approach as the
-sibling [DebianCloudInit](../DebianCloudInit) project: Ansible over the Proxmox API,
+sibling [proxmox-cloudinit-templates](https://github.com/alpauna/proxmox-cloudinit-templates) project (which builds template 9131): Ansible over the Proxmox API,
 shell scripts for every step, every secret in Ansible Vault, and a verify step.
 
 ```
@@ -39,7 +39,7 @@ shell scripts for every step, every secret in Ansible Vault, and a verify step.
 ## Quick start
 
 ```bash
-cd ~/Claude/ProxCenter
+git clone https://github.com/alpauna/proxcenter-proxmox-ansible.git && cd proxcenter-proxmox-ansible
 cp .env.example .env                 # PROXMOX_HOST / NODE / token id
 scripts/02-vault-setup.sh            # vault password file + every secret, encrypted
 scripts/01-fetch-pve-ca.sh root@pve3 # cluster CA so ProxCenter can verify Proxmox TLS
@@ -77,3 +77,7 @@ Day 2: `scripts/backup.sh` (encrypted DB dump), `scripts/upgrade.sh 1.5.2` (dige
 | `ansible/tasks/pve_token.yml` | least-privilege role/user/ACL/expiring token |
 | `ansible/files/docker-compose.yml` | upstream compose file at v1.5.1, unchanged |
 | `scripts/` | numbered setup steps, deploy, verify, backup, upgrade, destroy |
+
+## License
+
+MIT, see [LICENSE](LICENSE). ProxCenter itself is AGPL-3.0 and is not included; this repo only deploys it.

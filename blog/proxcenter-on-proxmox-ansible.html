@@ -2,6 +2,9 @@
 
 <p>This post deploys ProxCenter Community 1.5.1 as a VM <em>inside</em> my Proxmox cluster, on the management VLAN. It builds on the sealed cloud-init template from my <a href="https://alshowto.com/proxmox-cloud-init-template-ansible/">previous post</a>. The upstream install is a one-liner, <code>curl … | sudo bash</code>, and I didn't use it. Everything is done with <strong>Ansible</strong> instead: secrets in <strong>Ansible Vault</strong>, images pinned by digest, a least-privilege Proxmox account with an expiring token, and TLS to Proxmox actually verified. It's published through a <strong>Pangolin</strong> reverse proxy at <code>proxcenter.mgmt.alshowto.com</code>. As usual, every error I hit is listed at the end, with the fix.</p>
 
+<p><strong>Get the code:</strong> the playbooks, scripts and docs are on GitHub at <a href="https://github.com/alpauna/proxcenter-proxmox-ansible">https://github.com/alpauna/proxcenter-proxmox-ansible</a> (MIT).</p>
+<pre><code>git clone https://github.com/alpauna/proxcenter-proxmox-ansible.git</code></pre>
+
 <h2>What we are building</h2>
 <pre><code>                    Internet
                        │  https://proxcenter.mgmt.alshowto.com
@@ -146,7 +149,7 @@ Datastore.Audit Datastore.AllocateSpace Sys.Audit Pool.Audit SDN.Audit SDN.Use</
 ==> ProxCenter -> Proxmox connection
  OK connection 'pve-cluster' present
  OK connection verifies TLS (insecureTLS=False)</code></pre>
-<p>Your login is in the vault: <code>scripts/show-admin-password.sh</code>.</p>
+<p>The last two checks pass once the cluster CA from Step 3 is in place; without it the deploy leaves the connection out and those two report FAIL, which is the point. Your login is in the vault: <code>scripts/show-admin-password.sh</code>.</p>
 
 <h2>Step 6: Publish through Pangolin</h2>
 <p><code>*.mgmt.alshowto.com</code> already points at my Pangolin server, and ProxCenter's <code>NEXTAUTH_URL</code> and <code>APP_URL</code> are set to the public name, so all that's left is the resource:</p>
